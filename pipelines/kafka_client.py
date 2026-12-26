@@ -11,9 +11,30 @@ logger = get_logger(__name__)
 
 try:
     from confluent_kafka import Consumer, Producer, KafkaError  # type: ignore
+    from confluent_kafka.admin import AdminClient, NewTopic  # type: ignore
     KAFKA_LIB_AVAILABLE = True
 except Exception:
     KAFKA_LIB_AVAILABLE = False
+
+
+def ensure_kafka_topics(bootstrap_servers: str, topics: list[str]) -> None:
+    """Idempotently ensure Kafka topics exist prior to consuming."""
+    if not KAFKA_LIB_AVAILABLE:
+        return
+    try:
+        admin = AdminClient({"bootstrap.servers": bootstrap_servers})
+        existing = set(admin.list_topics(timeout=5.0).topics.keys())
+        missing = [NewTopic(t, num_partitions=1, replication_factor=1) for t in topics if t not in existing]
+        if missing:
+            futures = admin.create_topics(missing)
+            for topic_name, fut in futures.items():
+                try:
+                    fut.result(timeout=5.0)
+                    logger.info(f"Created Kafka topic '{topic_name}'")
+                except Exception:
+                    pass
+    except Exception as exc:
+        logger.warning(f"Kafka topic ensure skipped: {exc}")
 
 
 class FinShieldKafkaProducer:
@@ -72,6 +93,11 @@ def run_kafka_consumer_loop(
     settings = get_settings()
     if not KAFKA_LIB_AVAILABLE:
         raise RuntimeError("confluent-kafka library is not installed.")
+
+    ensure_kafka_topics(
+        settings.KAFKA_BOOTSTRAP_SERVERS,
+        [settings.KAFKA_TOPIC_RAW, settings.KAFKA_TOPIC_DLQ, settings.KAFKA_TOPIC_ALERTS],
+    )
 
     consumer = Consumer(
         {
